@@ -1,0 +1,380 @@
+#include "YEEP144.h"
+#include "YEEP144_DCMotor.h"
+#include "stm32h563xx.h"
+#include "stm32h5xx_hal.h"
+#include "YEEP144_DebugUART.h"
+#include "stm32h5xx_hal_uart_ex.h"
+#include "YEEP144_BluetoothUART.h"
+#include "YEEP144_I2C.h"
+#include "YEEP144_PushButton.h"
+#include "stdbool.h"
+#include "YEEP144_HCSR04.h"
+#include "YEEP144_GP2Y0E02B.h"
+#include "stm32h5xx_hal_i2c.h"
+
+void spin(int speed, int direction){
+    YEEP144_DCMotor_SetSpeed(4, speed);
+    YEEP144_DCMotor_SetSpeed(2, speed);
+    YEEP144_DCMotor_SetDirection(DCMOTOR4, direction);
+    YEEP144_DCMotor_SetDirection(DCMOTOR2, direction);
+}
+void stop(){
+    YEEP144_DCMotor_SetSpeed(4, 0);
+    YEEP144_DCMotor_SetSpeed(2, 0);
+    YEEP144_DCMotor_SetDirection(DCMOTOR4, DCMOTOR_STOP);
+    YEEP144_DCMotor_SetDirection(DCMOTOR2, DCMOTOR_STOP);
+}
+void delay(int ms){
+    HAL_Delay(ms);
+}
+void foward(int speed){
+    YEEP144_DCMotor_SetSpeed(4, speed);
+    YEEP144_DCMotor_SetSpeed(2, speed);
+    YEEP144_DCMotor_SetDirection(DCMOTOR4, DCMOTOR_CCW);
+    YEEP144_DCMotor_SetDirection(DCMOTOR2, DCMOTOR_CW);
+}
+
+
+typedef enum {
+    ROBOT_IDLE,
+    ROBOT_MANUAL,
+    ROBOT_PID,
+    ROBOT_MAPPING
+} RobotState;
+
+// Set to the verified mux channel for IR 1, from 0 to 3.
+static const int RIGHT_IR_MUX_BUS = 0;
+
+//PID settings
+static const float WALL_TARGET_CM = 10.0f;
+static const float WALL_MIN_CM = 1.0f;
+static const float WALL_MAX_CM = 100.0f;
+
+//PWM
+static const uint16_t PID_BASE_PWM = 3000U;
+static const uint16_t PID_MAX_PWM = 3500U;
+static const uint32_t PID_SAMPLE_MS = 50U;
+
+static const float WALL_KP = 45.0f;
+static const float WALL_KI = 5.0f;
+static const float WALL_KD = 50.0f;
+
+static RobotState robotState = ROBOT_IDLE;
+static volatile bool YellowPressed = false;
+static volatile bool BluePressed = false;
+
+static bool wallPidHasSample = false;
+static uint32_t wallPidLastTick;
+static float wallPidLastError;
+static float wallPidIntegral;
+
+static float clampFloat(float value, float lower, float upper)
+{
+    if (value < lower) {
+        return lower;
+    }
+    if (value > upper) {
+        return upper;
+    }
+    return value;
+}
+
+
+static bool readIrDistanceCm(uint8_t muxBus, float *distanceCm)
+{
+    const uint32_t timeoutMs = 10U;
+    uint8_t muxSelect = (uint8_t)(1U << muxBus);
+    uint8_t shiftReg;
+    uint8_t distanceReg[2];
+
+    if (HAL_I2C_Master_Transmit(
+            &hi2c2, I2C_MUX_ADDR, &muxSelect, 1U, timeoutMs) != HAL_OK) {
+        YEEP144_DebugUART_printf("Mux write failed\r\n");
+        return false;
+    }
+
+    if (HAL_I2C_Mem_Read(
+            &hi2c2, GP2Y0E02B_I2C_ADDR, GP2Y0E02B_SHIFT_REG_ADDR,
+            I2C_MEMADD_SIZE_8BIT, &shiftReg, 1U, timeoutMs) != HAL_OK) {
+        YEEP144_DebugUART_printf("Sensor shift read failed\r\n");
+        return false;
+    }
+
+    if (HAL_I2C_Mem_Read(
+            &hi2c2, GP2Y0E02B_I2C_ADDR, GP2Y0E02B_DISTANCE_REG_ADDR,
+            I2C_MEMADD_SIZE_8BIT, distanceReg, 2U, timeoutMs) != HAL_OK) {
+        YEEP144_DebugUART_printf("Sensor distance read failed\r\n");
+        return false;
+    }
+
+    uint32_t shift = shiftReg & 0x07U;
+    uint32_t raw = ((uint32_t)distanceReg[0] << 4)
+                   | (distanceReg[1] & 0x0FU);
+
+    *distanceCm = (float)raw / (float)(16U << shift);
+    return true;
+}
+
+static void testIrChannels(void)
+{
+    for (uint8_t channel = 0; channel < 4; ++channel) {
+        float cm;
+
+        if (readIrDistanceCm(channel, &cm)) {
+            YEEP144_DebugUART_printf("Mux %d: %d mm\r\n",
+                                     (int)channel, (int)(cm * 10.0f));
+        } else {
+            YEEP144_DebugUART_printf("Mux %d: I2C read failed\r\n",
+                                     (int)channel);
+        }
+    }
+}
+
+static void resetWallPid(void)
+{
+    wallPidHasSample = false;
+    wallPidIntegral = 0.0f;
+}
+
+static bool turn90(int direction);
+
+static bool updateWallPid(void)
+{
+    if (RIGHT_IR_MUX_BUS < 0 || RIGHT_IR_MUX_BUS > 3 ||
+        PID_SAMPLE_MS == 0U || PID_BASE_PWM == 0U ||
+        PID_MAX_PWM <= PID_BASE_PWM ||
+        PID_MAX_PWM > DCMOTOR_MAX_SPEED ||
+        !(WALL_MIN_CM < WALL_TARGET_CM && WALL_TARGET_CM < WALL_MAX_CM)) {
+        return false;
+    }
+
+    uint32_t now = HAL_GetTick();
+    uint32_t elapsedMs = now - wallPidLastTick;
+
+    if (wallPidHasSample && elapsedMs < PID_SAMPLE_MS) {
+        return true;
+    }
+
+    YEEP144_Ultrasonic1_Ping();
+    HAL_Delay(100);
+    float frontCm = YEEP144_Ultrasonic_TickTocm(ultrasonicTickLen[0]);
+
+    if (frontCm > 0.0f && frontCm <= 10.0f) {
+        stop();
+
+            if (!turn90(DCMOTOR_CW)) {
+            return false;
+        }
+
+        resetWallPid();
+        return true;
+    }
+
+    float distanceCm;
+        if (!readIrDistanceCm((uint8_t)RIGHT_IR_MUX_BUS, &distanceCm)) {
+            return false;
+    }
+
+        if (!(distanceCm >= WALL_MIN_CM && distanceCm <= WALL_MAX_CM)) {
+            return false;
+    }
+
+    // Positive error means the robot is too far from the right wall.
+    float error = distanceCm - WALL_TARGET_CM;
+    float proportional = WALL_KP * error;
+    float derivative = 0.0f;
+
+    // Limit steering so both motor commands stay within 0 to PID_MAX_PWM.
+    float headroom = (float)(PID_MAX_PWM - PID_BASE_PWM);
+    float steerLimit = clampFloat(headroom, 0.0f, (float)PID_BASE_PWM);
+
+    if (wallPidHasSample) {
+        float dt = (float)elapsedMs / 1000.0f;
+        derivative = WALL_KD * (error - wallPidLastError) / dt;
+
+        float nextIntegral = clampFloat(
+            wallPidIntegral + WALL_KI * error * dt,
+            -steerLimit, steerLimit);
+        float nextSteer = proportional + nextIntegral + derivative;
+
+        bool pushesPastRightLimit =
+            nextSteer > steerLimit && nextIntegral > wallPidIntegral;
+        bool pushesPastLeftLimit =
+            nextSteer < -steerLimit && nextIntegral < wallPidIntegral;
+
+        if (!pushesPastRightLimit && !pushesPastLeftLimit) {
+            wallPidIntegral = nextIntegral;
+        }
+    }
+
+    float steer = clampFloat(
+        proportional + wallPidIntegral + derivative,
+        -steerLimit, steerLimit);
+
+    uint16_t leftPwm = (uint16_t)((float)PID_BASE_PWM - steer);
+    uint16_t rightPwm = (uint16_t)((float)PID_BASE_PWM + steer);
+
+    YEEP144_DCMotor_SetSpeed(DCMOTOR2, leftPwm);
+    YEEP144_DCMotor_SetSpeed(DCMOTOR4, rightPwm);
+    YEEP144_DCMotor_SetDirection(DCMOTOR2, DCMOTOR_CW);
+    YEEP144_DCMotor_SetDirection(DCMOTOR4, DCMOTOR_CCW);
+
+    wallPidLastTick = now;
+    wallPidLastError = error;
+    wallPidHasSample = true;
+    return true;
+}
+
+static void setRobotState(RobotState nextState)
+{
+    if (nextState == robotState) {
+        return;
+    }
+
+    stop();
+    robotState = nextState;
+
+    if (robotState == ROBOT_PID) {
+        resetWallPid();
+    } else if (robotState == ROBOT_MANUAL) {
+        foward(2047);
+    }
+}
+
+bool startEncoderTurn(int speed, int direction,
+                      uint16_t targetCount, uint32_t timeoutMs)
+{
+    if (targetCount == 0U || targetCount > 32767U || timeoutMs == 0U) {
+        return false;
+    }
+
+    // Save each encoder's reading before starting the motors.
+    uint16_t start2 = YEEP144_Encoder2_Get();
+    uint16_t start4 = YEEP144_Encoder4_Get();
+    uint32_t startMs = HAL_GetTick();
+    bool done2 = false;
+    bool done4 = false;
+
+    spin(speed, direction);
+
+    while ((!done2 || !done4) && !YellowPressed &&
+           HAL_GetTick() - startMs < timeoutMs) {
+        // Subtract the starting readings. Handle both count directions
+        // and wraparound on a full 16-bit counter.
+        uint16_t ticks2 = (uint16_t)(YEEP144_Encoder2_Get() - start2);
+        uint16_t ticks4 = (uint16_t)(YEEP144_Encoder4_Get() - start4);
+
+        if (ticks2 > 32767U) {
+            ticks2 = (uint16_t)(0U - ticks2);
+        }
+        if (ticks4 > 32767U) {
+            ticks4 = (uint16_t)(0U - ticks4);
+        }
+
+        if (!done2 && ticks2 >= targetCount) {
+            YEEP144_DCMotor_SetSpeed(DCMOTOR2, 0);
+            YEEP144_DCMotor_SetDirection(DCMOTOR2, DCMOTOR_STOP);
+            done2 = true;
+        }
+        if (!done4 && ticks4 >= targetCount) {
+            YEEP144_DCMotor_SetSpeed(DCMOTOR4, 0);
+            YEEP144_DCMotor_SetDirection(DCMOTOR4, DCMOTOR_STOP);
+            done4 = true;
+        }
+    }
+
+    stop();
+    return done2 && done4 && !YellowPressed;
+}
+
+
+static bool turn90(int direction)
+{
+   
+    return startEncoderTurn(2500, direction, 950U, 2000U);
+}
+
+static void handleButtons(void)
+{
+    uint32_t interruptState = __get_PRIMASK();
+    __disable_irq();
+
+    bool yellow = YellowPressed;
+    bool blue = BluePressed;
+    YellowPressed = false;
+    BluePressed = false;
+
+    __set_PRIMASK(interruptState);
+
+    if (yellow) {
+        setRobotState(ROBOT_IDLE);
+    } else if (blue) {
+       //foward(2000);
+       setRobotState(ROBOT_PID);
+       //startEncoderTurn(2047, DCMOTOR_CW, 950U, 2000U);
+    }
+}
+
+static void updateRobot(void)
+{
+    switch (robotState) {
+    case ROBOT_IDLE:
+    case ROBOT_MANUAL:
+        break;
+
+    case ROBOT_PID:
+        if (!updateWallPid()) {
+            setRobotState(ROBOT_IDLE);
+        }
+        break;
+
+    case ROBOT_MAPPING:
+      
+        break;
+    }
+}
+
+int main(void){
+    YEEP144_Init();
+    YEEP144_DCMotor_Init();
+    stop();
+    YEEP144_Encoder2_Init();
+    YEEP144_Encoder4_Init();
+    YEEP144_DebugUART_Init();
+    YEEP144_BluetoothUART_Init();
+    YEEP144_PushButton_YellowInit();
+    YEEP144_PushButton_BlueInit();
+    YEEP144_Ultrasonic1_Init();
+    YEEP144_I2C_Init();
+
+
+    uint32_t lastBluetoothTx = HAL_GetTick();
+    unsigned long bluetoothCounter = 0;
+
+   
+    while (1) {
+    
+    handleButtons();
+    updateRobot();
+
+       uint32_t now = HAL_GetTick();
+
+    if (robotState == ROBOT_IDLE && (now - lastBluetoothTx) >= 500U) {
+        lastBluetoothTx = now;
+        YEEP144_BluetoothUART_printf("BT,%lu\r\n", bluetoothCounter++);
+}
+    }
+}
+
+ void YEEP144_PushButton_YellowCallback(void)
+    {
+    YellowPressed = true;
+    }
+
+    void YEEP144_PushButton_BlueCallback(void)
+    {
+    BluePressed = true;
+    }
+
+
+
